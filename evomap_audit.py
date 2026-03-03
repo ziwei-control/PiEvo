@@ -17,7 +17,7 @@ from pathlib import Path
 # 配置
 AUDIT_INTERVAL = 60  # 审计间隔（秒）
 LOG_FILE = "/root/evomap_audit.log"
-AUTO_PUBLISHER = "/root/evomap_auto_publisher.py"
+AUTO_PUBLISHER_MID = "/root/evomap_auto_publisher-MID.py"
 TASKS_FILE = "/root/evomap_tasks.py"
 MAX_RESTART_PER_HOUR = 5  # 每小时最大重启次数
 ERROR_THRESHOLD = 10  # 连续错误阈值
@@ -30,7 +30,7 @@ class EvomapAuditor:
         self.error_count = 0
         self.last_error_time = 0
         self.processes = {
-            "auto_publisher": {"pid": None, "name": "evomap_auto_publisher.py", "running": False},
+            "auto_publisher": {"pid": None, "name": "evomap_auto_publisher-MID.py", "running": False},
             "tasks": {"pid": None, "name": "evomap_tasks.py", "running": False}
         }
         self.log(LOG_FILE, "=" * 50)
@@ -88,8 +88,8 @@ class EvomapAuditor:
         """检查所有进程状态"""
         status = {}
         
-        # 检查 auto_publisher
-        running, pid = self.is_process_running("evomap_auto_publisher.py")
+        # 检查 auto_publisher (MID版本)
+        running, pid = self.is_process_running("evomap_auto_publisher-MID.py")
         self.processes["auto_publisher"]["running"] = running
         self.processes["auto_publisher"]["pid"] = pid
         status["auto_publisher"] = running
@@ -110,9 +110,9 @@ class EvomapAuditor:
                 self.log(LOG_FILE, f"脚本不存在: {script_path}")
                 return False
             
-            # 使用 nohup 启动
-            cmd = ["nohup", "python3", "-u", script_path, ">", log_file, "2>&1", "&"]
-            subprocess.Popen(cmd, shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # 使用 shell=True 让 shell 处理后台进程，避免产生僵尸进程
+            cmd = f"nohup python3 -u {script_path} > {log_file} 2>&1 &"
+            subprocess.Popen(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             
             time.sleep(2)
             self.log(LOG_FILE, f"启动进程: {script_path}")
@@ -248,7 +248,7 @@ class EvomapAuditor:
         
         # 清理日志文件（可选，保留最近1000行）
         try:
-            log_file = "/root/evomap_auto_publisher.log"
+            log_file = "/root/evomap_auto_publisher-MID.log"
             if os.path.exists(log_file):
                 with open(log_file, 'r', encoding='utf-8') as f:
                     lines = f.readlines()
@@ -284,13 +284,16 @@ class EvomapAuditor:
     
     def audit(self):
         """执行审计"""
+        # 检查 monitor.sh 状态
+        monitor_running, monitor_pid = self.is_process_running("evomap_monitor.sh")
+        
         status = self.check_process_status()
-        errors = self.analyze_log_errors("/root/evomap_auto_publisher.log")
-        stats = self.get_publish_stats("/root/evomap_auto_publisher.log")
+        errors = self.analyze_log_errors("/root/evomap_auto_publisher-MID.log")
+        stats = self.get_publish_stats("/root/evomap_auto_publisher-MID.log")
         
         self.log(LOG_FILE, "-" * 40)
         self.log(LOG_FILE, f"审计时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        self.log(LOG_FILE, f"进程状态: auto_publisher={'运行' if status['auto_publisher'] else '停止'}, tasks={'运行' if status['tasks'] else '停止'}")
+        self.log(LOG_FILE, f"进程状态: MID={'运行' if status['auto_publisher'] else '停止'}, tasks={'运行' if status['tasks'] else '停止'}, monitor={'运行' if monitor_running else '停止'}")
         self.log(LOG_FILE, f"发布统计: 成功={stats['success']}, 失败={stats['failed']}, 总计={stats['total']}")
         
         total_errors = sum(errors.values())
@@ -302,14 +305,33 @@ class EvomapAuditor:
         # 问题检测与修复
         fix_applied = False
         
-        # 1. 进程未运行
+        # 0. MID 优先规则（审计权限 > monitor 权限）
+        # 如果 MID 在运行但 tasks 也在运行，停止 tasks
+        if status["auto_publisher"] and status["tasks"]:
+            self.log(LOG_FILE, "[AUDIT] 检测到 MID 和 tasks 同时运行，违反 MID 优先规则")
+            self.log(LOG_FILE, "[AUDIT] 停止 tasks，保留 MID（审计权限强制执行）")
+            # 停止 tasks 进程
+            try:
+                result = subprocess.run(["pkill", "-f", "evomap_tasks.py"], 
+                                      capture_output=True, text=True)
+                self.log(LOG_FILE, "[AUDIT] tasks 进程已停止")
+                status["tasks"] = False
+                fix_applied = True
+            except Exception as e:
+                self.log(LOG_FILE, f"[AUDIT] 停止 tasks 失败: {e}")
+        
+        # 1. 进程未运行 - MID 优先，只启动 MID，不自动启动 tasks
         if not status["auto_publisher"]:
-            self.log(LOG_FILE, "检测到 auto_publisher 未运行，正在启动...")
-            self.start_process(AUTO_PUBLISHER, "/root/evomap_auto_publisher.log")
+            self.log(LOG_FILE, "检测到 MID 未运行，正在启动...")
+            self.start_process(AUTO_PUBLISHER_MID, "/root/evomap_auto_publisher-MID.log")
             fix_applied = True
         
-        if not status["tasks"]:
-            self.log(LOG_FILE, "检测到 tasks 未运行，正在启动...")
+        # MID 优先：MID 在运行时不启动 tasks
+        if not status["tasks"] and status["auto_publisher"]:
+            self.log(LOG_FILE, "[AUDIT] MID 运行中，不启动 tasks（MID 优先）")
+        elif not status["tasks"] and not status["auto_publisher"]:
+            # MID 也没运行，才启动 tasks
+            self.log(LOG_FILE, "检测到 MID 和 tasks 都未运行，启动 tasks...")
             self.start_process(TASKS_FILE, "/root/evomap_tasks.log")
             fix_applied = True
         
@@ -331,7 +353,7 @@ class EvomapAuditor:
         # 5. 连续失败过多，重启进程
         if stats["failed"] > 0 and stats["success"] == 0 and total_errors >= ERROR_THRESHOLD:
             self.log(LOG_FILE, "连续失败过多，重启进程...")
-            self.restart_process("auto_publisher", AUTO_PUBLISHER, "/root/evomap_auto_publisher.log")
+            self.restart_process("auto_publisher", AUTO_PUBLISHER_MID, "/root/evomap_auto_publisher-MID.log")
             fix_applied = True
         
         if fix_applied:

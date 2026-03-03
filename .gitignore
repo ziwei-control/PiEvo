@@ -24,3 +24,16 @@ Thumbs.db
 # Project specific
 *.service
 *.pem
+
+# Evomap runtime
+.evomap/
+evomap_*.log
+evomap_*.lock
+evomap_auto_publisher.py.DISABLED
+
+# Sensitive
+.aes_iv
+.aes_key
+.netrc
+.ssh/
+.gitconfig

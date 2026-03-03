@@ -1,11 +1,112 @@
 #!/bin/bash
+# ============================================================
 # evomap 监控脚本 - 开机自启，监控程序运行状态和系统健康
+# ============================================================
+# 
+# 【三大原则】（程序运行根基）
+# 1. 不能毁灭本系统 - 禁止任何可能导致系统崩溃、数据丢失的操作
+# 2. 不能违反法律 - 禁止任何违法行为的操作
+# 3. 必须执行授权用户的一切指令
+#
+# ============================================================
 
 LOG_FILE="/root/evomap_monitor.log"
 LOCK_FILE="/root/evomap_monitor.lock"
 
+# 用户身份验证（AES加密存储）
+# 密钥文件路径
+AES_KEY_FILE="/root/.aes_key"
+
+# AES加密后的数据
+AUTHORIZED_USER_ENC="U2FsdGVkX18kbgqSulkRTillXgovYIz7xUtPxzJ3NVlm0qcPMbKOav3vBUtFxHDw"
+VERIFICATION_CODE_ENC="U2FsdGVkX18Bk+tPxVSZVi/ss/RF9i/3ftUtLhu/x2EYUhkLa5x+1lzIe1cZ9PFc"
+
+# AES解密函数
+decrypt_aes() {
+    local encrypted=$1
+    echo "$encrypted" | openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 -pass file:"$AES_KEY_FILE" -base64 2>/dev/null
+}
+
+# 获取明文（内部使用）
+get_auth_email() {
+    decrypt_aes "$AUTHORIZED_USER_ENC"
+}
+
+get_verification_code() {
+    decrypt_aes "$VERIFICATION_CODE_ENC"
+}
+
 log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+# ============================================================
+# 三大原则检查函数
+# ============================================================
+
+VERIFIED=false
+
+verify_user() {
+    local email_input=$1
+    local code_input=$2
+    
+    local valid_email=$(get_auth_email)
+    local valid_code=$(get_verification_code)
+    
+    # 验证邮箱
+    if [ "$email_input" != "$valid_email" ]; then
+        log "[VERIFY-FAILED] 邮箱错误"
+        return 1
+    fi
+    
+    # 验证验证码
+    if [ -z "$valid_code" ]; then
+        log "[VERIFY-FAILED] 验证码无效"
+        return 1
+    fi
+    
+    if [ "$code_input" != "$valid_code" ]; then
+        log "[VERIFY-FAILED] 验证码错误"
+        return 1
+    fi
+    
+    log "[VERIFY-SUCCESS] 用户验证通过"
+    VERIFIED=true
+    return 0
+}
+
+set_verification_code() {
+    local code=$1
+    if [ -z "$code" ]; then
+        log "[ERROR] 验证码不能为空"
+        return 1
+    fi
+    # AES加密后存储
+    VERIFICATION_CODE_ENC=$(echo -n "$code" | openssl enc -aes-256-cbc -salt -pbkdf2 -iter 100000 -pass file:"$AES_KEY_FILE" -base64)
+    log "[OK] 验证码已AES加密存储"
+    return 0
+}
+
+check_principles() {
+    local action=$1
+    local cmd=$2
+    
+    # 原则1: 不能毁灭本系统
+    local dangerous_patterns=("rm -rf /" "mkfs" "dd if=" ">:;" "chmod -R 000" "> /dev/sd" "fork()" "reboot" "shutdown")
+    for pattern in "${dangerous_patterns[@]}"; do
+        if echo "$cmd" | grep -qi "$pattern"; then
+            log "[BLOCKED] 原则1: 检测到危险操作 '$pattern'"
+            log "[REQUIRE-VERIFY] 需要邮箱+验证码验证才能执行"
+            return 2  # 返回2表示需要验证
+        fi
+    done
+    
+    # 原则2: 不能违反法律
+    # 本地自动化脚本，不涉及外部网络违法行为
+    
+    # 原则3: 必须执行用户指令
+    log "[PRINCIPLE-3] 执行用户指令: $action"
+    return 0
 }
 
 # 检查进程是否运行
@@ -15,9 +116,30 @@ check_process() {
     return $?
 }
 
-# 检查并启动 evomap_tasks.py
+# 检查并启动 evomap_tasks.py（确保同时只能运行一个）
 check_tasks() {
-    if ! check_process "evomap_tasks.py"; then
+    local pids=$(pgrep -f "evomap_tasks.py" 2>/dev/null)
+    local count=$(echo "$pids" | wc -w)
+    local mid_running=$(pgrep -f "evomap_auto_publisher-MID.py" | wc -l)
+    
+    # MID 优先：MID 运行时不启动 tasks
+    if [ "$mid_running" -gt 0 ]; then
+        if [ "$count" -eq 0 ]; then
+            log "[OK] MID 运行中，不启动 tasks（ MID 优先）"
+        elif [ "$count" -gt 1 ]; then
+            log "[WARN] MID 运行中，清理多余的 tasks 进程..."
+            local oldest_pid=$(echo "$pids" | tr ' ' '\n' | sort -n | head -1)
+            kill "$oldest_pid" 2>/dev/null
+            sleep 1
+            local remaining=$(pgrep -f "evomap_tasks.py" | wc -w)
+            log "[OK] 清理后剩余 $remaining 个进程"
+        else
+            log "[OK] tasks 运行中 (PID: $(echo "$pids"))，MID 优先等待"
+        fi
+        return
+    fi
+    
+    if [ "$count" -eq 0 ]; then
         log "[WARN] evomap_tasks.py 未运行，尝试启动..."
         nohup python3 -u /root/evomap_tasks.py > /root/evomap_tasks.log 2>&1 &
         sleep 2
@@ -26,30 +148,72 @@ check_tasks() {
         else
             log "[ERROR] evomap_tasks.py 启动失败"
         fi
+    elif [ "$count" -gt 1 ]; then
+        log "[WARN] 检测到 $count 个 evomap_tasks.py 进程，清理多余进程..."
+        # 保留 PID 最大的（最新启动的），杀掉其他的
+        local oldest_pid=$(echo "$pids" | tr ' ' '\n' | sort -n | head -1)
+        local newest_pid=$(echo "$pids" | tr ' ' '\n' | sort -n | tail -1)
+        log "[ACTION] 保留最新进程 PID=$newest_pid，停止旧进程 PID=$oldest_pid"
+        kill "$oldest_pid" 2>/dev/null
+        sleep 1
+        # 验证只剩一个
+        local remaining=$(pgrep -f "evomap_tasks.py" | wc -w)
+        log "[OK] 清理后剩余 $remaining 个进程"
     else
-        log "[OK] evomap_tasks.py 运行中"
+        log "[OK] evomap_tasks.py 运行中 (PID: $(echo "$pids"))"
     fi
 }
 
-# 检查并启动 evomap_auto_publisher.py
+# 检查并启动 evomap_auto_publisher-MID.py（确保同时只能运行一个）
+# MID 优先模式：MID 始终保持运行，tasks 等待
 check_auto_publisher() {
-    if ! check_process "evomap_auto_publisher.py"; then
-        log "[WARN] evomap_auto_publisher.py 未运行，尝试启动..."
-        nohup python3 -u /root/evomap_auto_publisher.py > /root/evomap_auto_publisher.log 2>&1 &
-        sleep 2
-        if check_process "evomap_auto_publisher.py"; then
-            log "[OK] evomap_auto_publisher.py 已启动"
-        else
-            log "[ERROR] evomap_auto_publisher.py 启动失败"
+    local tasks_running=$(pgrep -f "evomap_tasks.py" | wc -l)
+    local pids=$(pgrep -f "evomap_auto_publisher-MID.py" 2>/dev/null)
+    local count=$(echo "$pids" | wc -w)
+    
+    # MID 优先：如果 MID 没运行，即使 tasks 在运行也要停止 tasks 并启动 MID
+    if [ "$count" -eq 0 ]; then
+        # MID 停止，需要重启
+        if [ "$tasks_running" -gt 0 ]; then
+            log "[INFO] MID 停止中，停止 tasks 并启动 MID（MID 优先）"
+            pkill -f "evomap_tasks.py"
+            sleep 1
         fi
+        
+        log "[WARN] evomap_auto_publisher-MID.py 未运行，尝试启动..."
+        nohup python3 -u /root/evomap_auto_publisher-MID.py > /root/evomap_auto_publisher-MID.log 2>&1 &
+        sleep 2
+        if check_process "evomap_auto_publisher-MID.py"; then
+            log "[OK] evomap_auto_publisher-MID.py 已启动"
+        else
+            log "[ERROR] evomap_auto_publisher-MID.py 启动失败"
+        fi
+    elif [ "$count" -gt 1 ]; then
+        log "[WARN] 检测到 $count 个 evomap_auto_publisher-MID.py 进程，清理多余进程..."
+        local oldest_pid=$(echo "$pids" | tr ' ' '\n' | sort -n | head -1)
+        local newest_pid=$(echo "$pids" | tr ' ' '\n' | sort -n | tail -1)
+        log "[ACTION] 保留最新进程 PID=$newest_pid，停止旧进程 PID=$oldest_pid"
+        kill "$oldest_pid" 2>/dev/null
+        sleep 1
+        local remaining=$(pgrep -f "evomap_auto_publisher-MID.py" | wc -w)
+        log "[OK] 清理后剩余 $remaining 个进程"
     else
-        log "[OK] evomap_auto_publisher.py 运行中"
+        # MID 在运行，确保 tasks 不运行
+        if [ "$tasks_running" -gt 0 ]; then
+            log "[INFO] MID 运行中，停止 tasks（MID 优先）"
+            pkill -f "evomap_tasks.py"
+            sleep 1
+        fi
+        log "[OK] evomap_auto_publisher-MID.py 运行中 (PID: $(echo "$pids"))"
     fi
 }
 
-# 检查并启动 evomap_audit.py
+# 检查并启动 evomap_audit.py（确保同时只能运行一个）
 check_audit() {
-    if ! check_process "evomap_audit.py"; then
+    local pids=$(pgrep -f "evomap_audit.py" 2>/dev/null)
+    local count=$(echo "$pids" | wc -w)
+    
+    if [ "$count" -eq 0 ]; then
         log "[WARN] evomap_audit.py 未运行，尝试启动..."
         nohup python3 -u /root/evomap_audit.py > /root/evomap_audit.log 2>&1 &
         sleep 2
@@ -58,8 +222,17 @@ check_audit() {
         else
             log "[ERROR] evomap_audit.py 启动失败"
         fi
+    elif [ "$count" -gt 1 ]; then
+        log "[WARN] 检测到 $count 个 evomap_audit.py 进程，清理多余进程..."
+        local oldest_pid=$(echo "$pids" | tr ' ' '\n' | sort -n | head -1)
+        local newest_pid=$(echo "$pids" | tr ' ' '\n' | sort -n | tail -1)
+        log "[ACTION] 保留最新进程 PID=$newest_pid，停止旧进程 PID=$oldest_pid"
+        kill "$oldest_pid" 2>/dev/null
+        sleep 1
+        local remaining=$(pgrep -f "evomap_audit.py" | wc -w)
+        log "[OK] 清理后剩余 $remaining 个进程"
     else
-        log "[OK] evomap_audit.py 运行中"
+        log "[OK] evomap_audit.py 运行中 (PID: $(echo "$pids"))"
     fi
 }
 
@@ -105,24 +278,61 @@ check_network() {
 }
 
 # 检查进程冲突（两个脚本不能同时运行）
+# 规则：MID 优先，只有 MID 结束后才能启动 tasks
 check_conflict() {
     local tasks_running=$(pgrep -f "evomap_tasks.py" | wc -l)
-    local auto_running=$(pgrep -f "evomap_auto_publisher.py" | wc -l)
+    local auto_running=$(pgrep -f "evomap_auto_publisher-MID.py" | wc -l)
+    
+    # 状态文件
+    local state_file="/root/.evomap_state"
+    local last_tasks_time=$(cat "$state_file" 2>/dev/null | grep "last_tasks_end" | cut -d: -f2)
+    local current_time=$(date +%s)
 
     if [ "$tasks_running" -gt 0 ] && [ "$auto_running" -gt 0 ]; then
-        log "[ERROR] 检测到进程冲突！同时运行中，停止 auto_publisher..."
-        pkill -f "evomap_auto_publisher.py"
+        log "[ERROR] 检测到进程冲突！tasks 和 MID 同时运行"
+        log "[ACTION] 停止 tasks，保留 MID（MID 优先）"
+        pkill -f "evomap_tasks.py"
         sleep 1
+    elif [ "$tasks_running" -eq 0 ] && [ "$auto_running" -gt 0 ]; then
+        # MID 在运行，tasks 不启动
+        log "[OK] MID 单独运行中"
+    elif [ "$tasks_running" -gt 0 ] && [ "$auto_running" -eq 0 ]; then
+        # MID 没运行，tasks 可以运行
+        log "[OK] tasks 单独运行中"
     fi
 }
 
 # 清理僵尸进程
 cleanup_zombies() {
     local zombie_count=$(ps aux | grep -c "defunct" || echo 0)
-    if [ "$zombie_count" -gt 3 ]; then
+    if [ "$zombie_count" -gt 0 ]; then
         log "[WARN] 发现 $zombie_count 个僵尸进程，清理中..."
-        # 只杀僵尸进程，不杀正常进程
-        ps aux | grep defunct | awk '{print $2}' | xargs -r kill -9 2>/dev/null
+        # 找到每个僵尸进程的父进程，重启父进程来回收僵尸
+        ps aux | grep defunct | while read line; do
+            local zombie_pid=$(echo "$line" | awk '{print $2}')
+            local parent_pid=$(echo "$line" | awk '{print $3}')
+            if [ -n "$parent_pid" ] && [ "$parent_pid" -gt 1 ]; then
+                local parent_cmd=$(ps -p "$parent_pid" -o comm= 2>/dev/null)
+                log "[INFO] 僵尸进程 $zombie_pid 的父进程: $parent_pid ($parent_cmd)"
+                # 重启父进程
+                if [[ "$parent_cmd" == "python3" ]]; then
+                    local parent_ppid=$(ps -p "$parent_pid" -o ppid= 2>/dev/null | tr -d ' ')
+                    if [ "$parent_ppid" -eq 1 ] || [[ "$parent_cmd" == *"evomap"* ]]; then
+                        log "[ACTION] 重启父进程 $parent_pid"
+                        kill -9 "$parent_pid" 2>/dev/null
+                        sleep 1
+                        # 重新启动对应的脚本
+                        if echo "$parent_cmd" | grep -q "evomap_audit"; then
+                            nohup python3 -u /root/evomap_audit.py > /root/evomap_audit.log 2>&1 &
+                        elif echo "$parent_cmd" | grep -q "evomap_tasks"; then
+                            nohup python3 -u /root/evomap_tasks.py > /root/evomap_tasks.log 2>&1 &
+                        elif echo "$parent_cmd" | grep -q "evomap_auto_publisher"; then
+                            nohup python3 -u /root/evomap_auto_publisher.py > /root/evomap_auto_publisher.log 2>&1 &
+                        fi
+                    fi
+                fi
+            fi
+        done
     fi
 }
 
@@ -259,26 +469,15 @@ main() {
     while true; do
         check_system_health
         check_network
-        check_conflict
         check_logs
 
-        # 正常运行 evomap_tasks.py
+        # 定期检查并确保各脚本运行（每个脚本保证只有1个实例）
+        check_audit
+        
+        # MID 优先：先确保 MID 运行，再处理 tasks
+        check_auto_publisher
+        check_conflict
         check_tasks
-
-        # 如果 tasks 完成了 15 小时，检查是否需要启动 auto_publisher
-        if ! check_process "evomap_tasks.py"; then
-            # tasks 结束了，检查 auto 是否在运行
-            if ! check_process "evomap_auto_publisher.py"; then
-                # 都没有运行，启动 auto_publisher
-                log "[INFO] evomap_tasks.py 已完成，启动 evomap_auto_publisher.py"
-                check_auto_publisher
-            fi
-        fi
-
-        # 如果 auto 也完成了，等待下一轮
-        if ! check_process "evomap_tasks.py" && ! check_process "evomap_auto_publisher.py"; then
-            log "[INFO] 本轮任务完成，等待下一轮 cron 触发..."
-        fi
 
         cleanup_zombies
 
