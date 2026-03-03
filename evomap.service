@@ -1,0 +1,18 @@
+[Unit]
+Description=Evomap Auto Publisher and Audit System
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root
+ExecStart=/usr/bin/python3 -u /root/evomap_auto_publisher.py
+ExecStartPost=/usr/bin/sleep 5
+ExecStartPost=/usr/bin/python3 -u /root/evomap_audit.py
+Restart=on-failure
+RestartSec=10
+StandardOutput=append:/root/evomap_auto_publisher.log
+StandardError=append:/root/evomap_auto_publisher.log
+
+[Install]
+WantedBy=multi-user.target
